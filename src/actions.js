@@ -1,6 +1,6 @@
-// Hover Edit 2.0.0 — Core Message Actions
+// Hover Edit 2.1.0 — Core Message Actions
 // Edit at point, copy raw message, delete message/swipe, save as new swipe, post as character,
-// and non-blocking token count refresh.
+// jump to previous/next message top, and non-blocking token count refresh.
 
 import { LOG, TIMING } from './constants.js';
 import {
@@ -35,6 +35,7 @@ import {
     hoveredMessage,
     placeCaret,
     registerFallbackTextarea,
+    scrollChatBy,
     settleLayout,
     sleep,
     waitFor,
@@ -254,7 +255,7 @@ function isSwipeOnlyDelete(mes) {
     if (id < 0) return false;
     const chat = getChatArray();
     const msg = chat?.[id];
-    return Boolean(msg && Array.isArray(msg.swipes) && msg.swipes.length > 1 && !msg.is_user && id === chat.length - 1);
+    return Boolean(msg && Array.isArray(msg.swipes) && msg.swipes.length > 1 && !msg.is_user && !msg.is_system && id === chat.length - 1);
 }
 
 function closeOpenEditorQuietly(mes) {
@@ -285,25 +286,41 @@ async function confirmDeletion(mes, swipeOnly) {
 async function deleteAtPoint(x, y) {
     const mes = hoveredMessage(x, y);
     if (!mes) return;
+    if (isGenerationInProgress()) {
+        window.toastr?.warning('Wait for the current response to finish generating before deleting.', 'Hover Edit');
+        return;
+    }
     const mesIdStr = mes.getAttribute('mesid');
     const mesId = getMesId(mes);
     if (mesId < 0) return;
 
+    const origMsg = getChatArray()?.[mesId] ?? null;
+    const origSwipeId = origMsg?.swipe_id;
     const wasSwipeOnly = isSwipeOnlyDelete(mes);
     if (cfg().confirmDelete && !(await confirmDeletion(mes, wasSwipeOnly))) return;
     if (!mes.isConnected || mes.getAttribute('mesid') !== mesIdStr) return;
+
+    const curMsg = getChatArray()?.[mesId] ?? null;
+    if (origMsg && (curMsg !== origMsg || curMsg?.swipe_id !== origSwipeId)) return;
+    if (isGenerationInProgress()) {
+        window.toastr?.warning('Wait for the current response to finish generating before deleting.', 'Hover Edit');
+        return;
+    }
 
     const nowSwipeOnly = isSwipeOnlyDelete(mes);
     if (cfg().confirmDelete && nowSwipeOnly !== wasSwipeOnly) {
         if (!(await confirmDeletion(mes, nowSwipeOnly))) return;
         if (!mes.isConnected || mes.getAttribute('mesid') !== mesIdStr) return;
+        const postMsg = getChatArray()?.[mesId] ?? null;
+        if (origMsg && (postMsg !== origMsg || postMsg?.swipe_id !== origSwipeId)) return;
     }
 
     cancelActiveRestore();
 
     if (nowSwipeOnly) {
         closeOpenEditorQuietly(mes);
-        const ok = await deleteSwipeDirect();
+        const swipeIdx = Number.isInteger(origSwipeId) && origSwipeId >= 0 ? origSwipeId : 0;
+        const ok = await deleteSwipeDirect(mesId, swipeIdx);
         if (!ok) {
             window.toastr?.warning('This SillyTavern version has no way for Hover Edit to delete a single swipe.', 'Hover Edit');
         }
@@ -371,6 +388,10 @@ function cloneExtra(extra, keepTokenCount = false) {
 
 export async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
     if (actionState.swipeSaving) return;
+    if (isGenerationInProgress()) {
+        window.toastr?.warning('Wait for the current response to finish generating before saving as a new swipe.', 'Hover Edit');
+        return;
+    }
     const mesId = getMesId(mes);
     const chatArr = getChatArray();
     const msg = mesId >= 0 ? chatArr?.[mesId] : null;
@@ -426,7 +447,8 @@ export async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
             try { updateMessageBlock(mesId, msg); } catch (err) { console.warn(LOG, 're-render failed', err); }
         }
 
-        const counter = mes.querySelector('.swipes-counter');
+        const liveMes = findMessageById(document.getElementById('chat'), mesId) ?? mes;
+        const counter = liveMes.querySelector('.swipes-counter');
         if (counter) counter.textContent = `${msg.swipe_id + 1}\u200b/\u200b${msg.swipes.length}`;
         if (mesId === chatArr.length - 1) {
             showSwipeButtons();
@@ -434,29 +456,33 @@ export async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
         }
 
         const tokCount = await Promise.race([tokenPromise, sleep(TIMING.TOKEN_COUNT_WAIT_MS).then(() => undefined)]);
-        const tokEl = mes.querySelector('.tokenCounterDisplay');
+        const curMes = findMessageById(document.getElementById('chat'), mesId) ?? liveMes;
+        const tokEl = curMes.querySelector('.tokenCounterDisplay');
         if (typeof tokCount === 'number') {
-            if (msg.swipe_info[newSwipeIdx]) {
-                msg.swipe_info[newSwipeIdx].extra = { ...(msg.swipe_info[newSwipeIdx].extra ?? {}), token_count: tokCount };
-            }
             const curChat = getChatArray();
-            if (curChat?.[mesId] === msg && msg.swipe_id === newSwipeIdx && msg.mes === newText) {
-                msg.extra.token_count = tokCount;
-                if (tokEl) tokEl.textContent = `${tokCount}t`;
+            if (curChat?.[mesId] === msg && msg.swipes?.[newSwipeIdx] === newText) {
+                if (msg.swipe_info[newSwipeIdx]) {
+                    msg.swipe_info[newSwipeIdx].extra = { ...(msg.swipe_info[newSwipeIdx].extra ?? {}), token_count: tokCount };
+                }
+                if (msg.swipe_id === newSwipeIdx && msg.mes === newText) {
+                    msg.extra.token_count = tokCount;
+                    if (tokEl) tokEl.textContent = `${tokCount}t`;
+                }
             }
         } else {
             if (tokEl) tokEl.textContent = '';
             if (tokCount === undefined) {
                 tokenPromise.then((lateCount) => {
                     if (typeof lateCount !== 'number') return;
+                    const curChat = getChatArray();
+                    if (curChat?.[mesId] !== msg || msg.swipes?.[newSwipeIdx] !== newText) return;
                     if (msg.swipe_info[newSwipeIdx]) {
                         msg.swipe_info[newSwipeIdx].extra = { ...(msg.swipe_info[newSwipeIdx].extra ?? {}), token_count: lateCount };
                     }
-                    const curChat = getChatArray();
-                    if (curChat?.[mesId] !== msg || msg.swipe_id !== newSwipeIdx || msg.mes !== newText) return;
+                    if (msg.swipe_id !== newSwipeIdx || msg.mes !== newText) return saveChat(true);
                     msg.extra.token_count = lateCount;
-                    const curMes = findMessageById(document.getElementById('chat'), mesId);
-                    const curTok = curMes?.querySelector('.tokenCounterDisplay');
+                    const latestMes = findMessageById(document.getElementById('chat'), mesId);
+                    const curTok = latestMes?.querySelector('.tokenCounterDisplay');
                     if (curTok) curTok.textContent = `${lateCount}t`;
                     return saveChat(true);
                 }).catch((err) => console.warn(LOG, err));
@@ -521,6 +547,9 @@ async function postAsCharacter(text, speaker, chatArr) {
 
     try {
         await emitEvent('MESSAGE_RECEIVED', id, 'extension');
+        if (msg.swipe_id === 0 && Array.isArray(msg.swipes) && msg.swipes.length === 1) {
+            msg.swipes[0] = msg.mes;
+        }
         countedText = msg.mes;
         tokenPromise = countMessageTokens(countedText);
         fastCount = await Promise.race([tokenPromise, sleep(TIMING.TOKEN_COUNT_WAIT_MS).then(() => undefined)]);
@@ -534,7 +563,7 @@ async function postAsCharacter(text, speaker, chatArr) {
     } catch (err) {
         const at = chatArr.lastIndexOf(msg);
         if (at !== -1) chatArr.splice(at, 1);
-        if (rendered) findMessageById(document.getElementById('chat'), id)?.remove();
+        if (rendered) findMessageById(document.getElementById('chat'), at !== -1 ? at : id)?.remove();
         showSwipeButtons();
         throw err;
     }
@@ -550,11 +579,12 @@ async function postAsCharacter(text, speaker, chatArr) {
     if (fastCount === undefined && tokenPromise) {
         tokenPromise.then((lateCount) => {
             if (typeof lateCount !== 'number') return;
+            const curChat = getChatArray();
+            if (curChat?.[id] !== msg || msg.swipes?.[0] !== countedText) return;
             if (msg.swipe_info[0]) {
                 msg.swipe_info[0].extra = { ...(msg.swipe_info[0].extra ?? {}), token_count: lateCount };
             }
-            const curChat = getChatArray();
-            if (curChat?.[id] !== msg || msg.swipe_id !== 0 || msg.mes !== countedText) return;
+            if (msg.swipe_id !== 0 || msg.mes !== countedText) return saveChat(true);
             msg.extra.token_count = lateCount;
             const counter = findMessageById(document.getElementById('chat'), id)?.querySelector('.tokenCounterDisplay');
             if (counter) counter.textContent = `${lateCount}t`;
@@ -567,25 +597,26 @@ function notifyInput(ta) {
     ta.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+const DRAFT_STORAGE_KEY = /^(?:chat_?draft|send_?textarea|unsent_?input|draft_?message|st_?draft|input_?draft|saved_?draft)/i;
+
 function purgeSavedDraft(text) {
     const wanted = String(text ?? '').trim();
     if (!wanted) return;
-    const draftKey = /input|draft|textarea|unsent|restore/i;
     const matchesVal = (val) => typeof val === 'string' && val.trim() === wanted;
 
     for (const store of [window.localStorage, window.sessionStorage]) {
         try {
             for (const key of Object.keys(store)) {
-                if (draftKey.test(key) && matchesVal(store.getItem(key))) store.removeItem(key);
+                if (DRAFT_STORAGE_KEY.test(key) && matchesVal(store.getItem(key))) store.removeItem(key);
             }
         } catch { /* storage unavailable */ }
     }
     try {
         const accountStorage = getContext()?.accountStorage;
         const state = accountStorage?.getState?.() ?? accountStorage?.state;
-        if (state && typeof state === 'object') {
+        if (state && typeof state === 'object' && typeof accountStorage?.removeItem === 'function') {
             for (const key of Object.keys(state)) {
-                if (draftKey.test(key) && matchesVal(state[key])) accountStorage.removeItem(key);
+                if (DRAFT_STORAGE_KEY.test(key) && matchesVal(state[key])) accountStorage.removeItem(key);
             }
         }
     } catch { /* accountStorage unavailable */ }
@@ -651,4 +682,89 @@ export function postFromSendBox(e) {
         actionState.posting = false;
     });
     return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Jump to previous / next message top                                 */
+/* ------------------------------------------------------------------ */
+
+const MESSAGE_TOP_TOLERANCE_PX = 4;
+
+function getTopLevelMessages(chat) {
+    if (!chat) return [];
+    const direct = chat.querySelectorAll(':scope > .mes');
+    if (direct.length) return direct;
+    const list = [];
+    for (const el of chat.querySelectorAll('.mes')) {
+        if (!el.parentElement?.closest('.mes')) list.push(el);
+    }
+    return list;
+}
+
+export function canScrollMessages() {
+    const chat = document.getElementById('chat');
+    if (!chat || chat.clientHeight <= 0) return false;
+    const messages = getTopLevelMessages(chat);
+    for (let i = 0; i < messages.length; i++) {
+        if (messages[i].offsetHeight > 0) return true;
+    }
+    return false;
+}
+
+export function scrollToAdjacentMessage(direction) {
+    const chat = document.getElementById('chat');
+    if (!chat) return false;
+    const messages = getTopLevelMessages(chat);
+    if (!messages.length) return false;
+
+    const paddingTop = parseFloat(getComputedStyle(chat).paddingTop) || 0;
+    const anchorTop = chat.getBoundingClientRect().top + chat.clientTop + paddingTop;
+    let targetTop = null;
+
+    // O(log N) binary search over monotonic message tops, skipping zero-height hidden nodes.
+    let lo = 0;
+    let hi = messages.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        let v = mid;
+        let rect = null;
+        while (v <= hi) {
+            const r = messages[v].getBoundingClientRect();
+            if (r.height > 0) { rect = r; break; }
+            v++;
+        }
+        if (!rect) {
+            hi = mid - 1;
+            continue;
+        }
+        const diff = rect.top - anchorTop;
+        if (direction < 0) {
+            // Previous message: last visible message whose top is above anchorTop - tolerance.
+            if (diff < -MESSAGE_TOP_TOLERANCE_PX) {
+                targetTop = rect.top;
+                lo = v + 1;
+            } else {
+                hi = mid - 1;
+            }
+        } else {
+            // Next message: first visible message whose top is below anchorTop + tolerance.
+            if (diff > MESSAGE_TOP_TOLERANCE_PX) {
+                targetTop = rect.top;
+                hi = mid - 1;
+            } else {
+                lo = v + 1;
+            }
+        }
+    }
+
+    cancelActiveRestore();
+    if (targetTop !== null) {
+        scrollChatBy(chat, targetTop - anchorTop);
+        return true;
+    }
+    if (direction < 0 && chat.scrollTop > 0) {
+        scrollChatBy(chat, -chat.scrollTop);
+        return true;
+    }
+    return false;
 }

@@ -1,8 +1,8 @@
-// Hover Edit 2.0.0 — Constants & Defaults
+// Hover Edit 2.1.0 — Constants & Defaults
 
 export const MODULE = 'hover_edit';
 export const LOG = '[Hover Edit]';
-export const VERSION = '2.0.0';
+export const VERSION = '2.1.0';
 
 export const HOTKEY_DEFAULTS = Object.freeze({
     edit: Object.freeze({ code: 'KeyE', ctrl: false, alt: true, shift: false, meta: false }),
@@ -11,6 +11,8 @@ export const HOTKEY_DEFAULTS = Object.freeze({
     save: Object.freeze({ code: 'KeyW', ctrl: false, alt: true, shift: false, meta: false }),
     swipe: Object.freeze({ code: 'KeyQ', ctrl: false, alt: true, shift: false, meta: false }),
     post: Object.freeze({ code: 'Enter', ctrl: false, alt: true, shift: false, meta: false }),
+    prevMessage: Object.freeze({ code: 'PageUp', ctrl: false, alt: true, shift: false, meta: false }),
+    nextMessage: Object.freeze({ code: 'PageDown', ctrl: false, alt: true, shift: false, meta: false }),
 });
 
 export const HOTKEY_SLOTS = Object.freeze({
@@ -62,6 +64,22 @@ export const HOTKEY_SLOTS = Object.freeze({
         name: 'post as character',
         needsModifierInInput: true,
     }),
+    prevMessage: Object.freeze({
+        setting: 'prevMessageHotkey',
+        def: HOTKEY_DEFAULTS.prevMessage,
+        btn: '#hover_edit_prev_msg_hotkey_btn',
+        reset: '#hover_edit_prev_msg_reset_btn',
+        name: 'previous message',
+        needsModifierInInput: false,
+    }),
+    nextMessage: Object.freeze({
+        setting: 'nextMessageHotkey',
+        def: HOTKEY_DEFAULTS.nextMessage,
+        btn: '#hover_edit_next_msg_hotkey_btn',
+        reset: '#hover_edit_next_msg_reset_btn',
+        name: 'next message',
+        needsModifierInInput: false,
+    }),
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -80,6 +98,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
     deleteHotkey: { ...HOTKEY_DEFAULTS.delete },
     swipeHotkey: { ...HOTKEY_DEFAULTS.swipe },
     postHotkey: { ...HOTKEY_DEFAULTS.post },
+    prevMessageHotkey: { ...HOTKEY_DEFAULTS.prevMessage },
+    nextMessageHotkey: { ...HOTKEY_DEFAULTS.nextMessage },
 });
 
 export const TIMING = Object.freeze({
@@ -126,4 +146,5 @@ export const KEY_LABELS = Object.freeze({
     Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
     Backslash: '\\', Semicolon: ';', Quote: '\'', Comma: ',', Period: '.', Slash: '/',
     ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+    PageUp: 'Page Up', PageDown: 'Page Down',
 });

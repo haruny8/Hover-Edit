@@ -1,4 +1,4 @@
-// Hover Edit 2.0.0 — Main Entrypoint & Event Coordinator
+// Hover Edit 2.1.0 — Main Entrypoint & Event Coordinator
 // https://github.com/serioos/Hover-Edit
 
 import {
@@ -35,12 +35,14 @@ import {
 import { cancelActiveRestore, onEditFinishing } from './src/restore.js';
 import {
     actionState,
+    canScrollMessages,
     cancelPendingDraftPurge,
     copyHovered,
     deleteHovered,
     postFromSendBox,
     refreshMessageTokenCount,
     saveEditAsNewSwipe,
+    scrollToAdjacentMessage,
     triggerEdit,
 } from './src/actions.js';
 
@@ -53,6 +55,8 @@ const HOTKEY_ACTIONS = [
     { setting: 'hotkey', canRun: (x, y) => Boolean(hoveredMesText(x, y)), run: () => triggerEdit(lastX, lastY) },
     { setting: 'copyHotkey', canRun: (x, y) => Boolean(hoveredMessage(x, y)), run: () => copyHovered(lastX, lastY) },
     { setting: 'deleteHotkey', canRun: (x, y) => Boolean(hoveredMessage(x, y)), run: () => deleteHovered(lastX, lastY) },
+    { setting: 'prevMessageHotkey', allowRepeat: true, canRun: () => canScrollMessages(), run: () => scrollToAdjacentMessage(-1) },
+    { setting: 'nextMessageHotkey', allowRepeat: true, canRun: () => canScrollMessages(), run: () => scrollToAdjacentMessage(1) },
 ];
 
 /* ------------------------------------------------------------------ */
@@ -125,17 +129,20 @@ function handleEditorKey(e) {
     }
 
     // Escape: SillyTavern 1.19+ saves on Escape when power_user.auto_save_msg_edits is true,
-    // and cancels otherwise. Match that exact reason so caret mapping uses the right text.
+    // and cancels otherwise. Return true so onKeyDown skips HOTKEY_ACTIONS while letting the
+    // event propagate to SillyTavern.
     if (!e.repeat && e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
         const reason = isAutoSaveEditsEnabled() ? 'save' : 'cancel';
         onEditFinishing(mes, ta, reason, e, cfg).catch((err) => console.warn(LOG, err));
-        return false;
+        return true;
     }
 
-    // SillyTavern's native Ctrl/Cmd + Enter save
-    if (!e.repeat && e.key === 'Enter' && (e.ctrlKey !== e.metaKey) && !e.altKey && !e.shiftKey) {
+    // SillyTavern's native Ctrl/Cmd + Enter save (including NumpadEnter).
+    // Return true so onKeyDown does not fall through into HOTKEY_ACTIONS.
+    if (!e.repeat && (e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === 'Enter')
+        && (e.ctrlKey !== e.metaKey) && !e.altKey && !e.shiftKey) {
         onEditFinishing(mes, ta, 'save', e, cfg).catch((err) => console.warn(LOG, err));
-        return false;
+        return true;
     }
 
     return false;
@@ -151,10 +158,11 @@ function onKeyDown(e) {
     }
 
     if (isEditTextarea(e.target) && handleEditorKey(e)) return;
-    if (e.repeat || !e.isTrusted || e.isComposing) return;
+    if (!e.isTrusted || e.isComposing) return;
 
     const action = HOTKEY_ACTIONS.find((a) => hotkeyMatches(e, cfg()[a.setting]));
     if (!action) return;
+    if (e.repeat && !action.allowRepeat) return;
 
     const hk = cfg()[action.setting];
     const hasModifier = hk.ctrl || hk.alt || hk.meta;
@@ -202,7 +210,10 @@ function onClickCapture(e) {
     const target = e.target;
     if (!(target instanceof Element)) return;
 
-    const btn = target.closest('.mes_edit_done, .mes_edit_cancel, .mes_edit_delete, .mes_edit');
+    const chat = document.getElementById('chat');
+    const btn = chat?.contains(target)
+        ? target.closest('.mes_edit_done, .mes_edit_cancel, .mes_edit_delete, .mes_edit')
+        : null;
     if (btn) {
         if (btn.classList.contains('mes_edit_delete')) {
             editorState.currentEditor = null;

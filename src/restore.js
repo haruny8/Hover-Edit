@@ -1,4 +1,4 @@
-// Hover Edit 2.0.0 — Resilient Caret-Scroll Restoration Engine
+// Hover Edit 2.1.0 — Resilient Caret-Scroll Restoration Engine
 // Defends against late DOM/layout rewrites and programmatic scroll overrides from
 // message-formatting extensions (regex scripts, custom HTML/CSS cards, iframes, collapsibles, etc.)
 // while yielding immediately to any genuine user scroll, click, touch, or key input.
@@ -8,13 +8,14 @@ import { onEvent } from './st-api.js';
 import {
     caretPos,
     caretViewportY,
+    collectVisibleText,
     editorState,
     findEditTextarea,
     findMessageById,
-    getVisibleText,
     highlightRenderedPositions,
     nextFrame,
     resolveTextPositions,
+    resolveTextPositionsFromIndex,
     scrollChatBy,
     waitFor,
 } from './dom-caret.js';
@@ -28,12 +29,14 @@ import {
 
 let finishToken = 0;
 let activeCleanup = null;
+let activeFinishingTa = null;
 
 /**
  * Invalidate any in-flight finish restoration (e.g. when a new edit starts or chat changes).
  */
 export function cancelActiveRestore() {
     finishToken++;
+    activeFinishingTa = null;
     if (activeCleanup) {
         const fn = activeCleanup;
         activeCleanup = null;
@@ -103,7 +106,9 @@ function resolveTargetViewportY(mesText, state, caret) {
         for (const delta of [-24, 24, -80, 80, -200, 200]) {
             const altIdx = locateRenderedFromState(full, state.rawState, delta, state.cachedNormFull);
             if (altIdx === null || altIdx < 0 || altIdx >= full.length) continue;
-            const altPos = resolveTextPositions(mesText, altIdx, -1, -1).caret;
+            const altPos = state.cachedTextIndex
+                ? resolveTextPositionsFromIndex(state.cachedTextIndex, altIdx, -1, -1).caret
+                : resolveTextPositions(mesText, altIdx, -1, -1).caret;
             const altY = rectYAtPosition(altPos);
             if (altY !== null) return altY;
         }
@@ -128,7 +133,7 @@ const IGNORED_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Nu
 function watchUserInput(initialEvent = null, onMoved = null) {
     let moved = false;
     const trigger = (e) => {
-        if (e === initialEvent) return;
+        if (!e.isTrusted || e === initialEvent) return;
         if (e.type === 'keydown' && IGNORED_KEYS.has(e.key)) return;
         if (moved) return;
         moved = true;
@@ -154,28 +159,32 @@ function waitForRenderReady(chat, mesId, reason, signal = null) {
         return m && !findEditTextarea(m) ? m : null;
     }, TIMING.EDITOR_CLOSE_TIMEOUT_MS, signal);
 
-    // Wait briefly for SillyTavern's MESSAGE_UPDATED event (which fires after messageFormatting
-    // and is what formatting extensions hook into). Skip for swipe saves where it is not awaited.
+    // Wait briefly for SillyTavern's MESSAGE_UPDATED event only on save (it is not emitted on
+    // cancel or swipe saves, avoiding an unnecessary 120ms stall on every canceled edit).
     let offUpdated = null;
+    let onAbortUpdated = null;
     let updatedResolved = false;
     let messageUpdated = null;
     const releaseUpdated = () => {
         offUpdated?.();
         offUpdated = null;
+        if (onAbortUpdated) {
+            signal?.removeEventListener('abort', onAbortUpdated);
+            onAbortUpdated = null;
+        }
     };
 
-    if (reason !== 'swipe' && !signal?.aborted) {
+    if (reason === 'save' && !signal?.aborted) {
         messageUpdated = new Promise((resolve) => {
             const targetId = Number(mesId);
-            const onAbort = () => {
+            onAbortUpdated = () => {
                 releaseUpdated();
                 resolve(false);
             };
-            signal?.addEventListener('abort', onAbort, { once: true });
+            signal?.addEventListener('abort', onAbortUpdated, { once: true });
             offUpdated = onEvent('MESSAGE_UPDATED', (id) => {
                 if (Number(id) === targetId) {
                     updatedResolved = true;
-                    signal?.removeEventListener('abort', onAbort);
                     releaseUpdated();
                     resolve(true);
                 }
@@ -222,7 +231,9 @@ function applyFinish(state, chat, mes, settings, selfGuard) {
     state.rawState ??= prepareRawFinishState(state.value, state.pos);
 
     if (state.domDirty || state.cachedMesText !== mesText || state.cachedFull === null) {
-        const full = getVisibleText(mesText);
+        const collected = collectVisibleText(mesText);
+        const full = collected.text;
+        state.cachedTextIndex = collected;
         if (state.cachedMesText !== mesText || state.cachedFull !== full) {
             const normFull = normalize(full);
             const idx = locateRenderedFromState(full, state.rawState, 0, normFull);
@@ -253,12 +264,14 @@ function applyFinish(state, chat, mes, settings, selfGuard) {
                 || (state.cachedPositions.sPos?.node?.isConnected && state.cachedPositions.ePos?.node?.isConnected));
 
         if (!posValid) {
-            state.cachedPositions = resolveTextPositions(
-                mesText,
-                idx,
-                settings.highlight ? state.cachedWordStart : -1,
-                settings.highlight ? state.cachedWordEnd : -1,
-            );
+            const ws = settings.highlight ? state.cachedWordStart : -1;
+            const we = settings.highlight ? state.cachedWordEnd : -1;
+            const resolved = state.cachedTextIndex
+                ? resolveTextPositionsFromIndex(state.cachedTextIndex, idx, ws, we)
+                : resolveTextPositions(mesText, idx, ws, we);
+            state.cachedPositions = resolved.caret?.node?.isConnected
+                ? resolved
+                : resolveTextPositions(mesText, idx, ws, we);
         }
         ({ caret, sPos, ePos } = state.cachedPositions);
     }
@@ -314,6 +327,10 @@ function applyFinish(state, chat, mes, settings, selfGuard) {
  * while the edit textarea still exists in the DOM.
  */
 export async function onEditFinishing(mes, textarea, reason = 'save', initialEvent = null, getSettings) {
+    // Deduplicate when a native shortcut (Ctrl/Cmd+Enter or Escape) triggers a programmatic
+    // .mes_edit_done / .mes_edit_cancel click while the same textarea is still in the DOM.
+    if (activeFinishingTa === textarea) return;
+
     if (editorState.currentEditor === textarea) editorState.currentEditor = null;
     const settings = getSettings();
     if (!settings.enabled || (!settings.scrollOnDone && !settings.highlight && !settings.reopenCollapsed)) return;
@@ -339,6 +356,7 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
         domDirty: true,
         cachedMesText: null,
         cachedFull: null,
+        cachedTextIndex: null,
         cachedNormFull: null,
         cachedIdx: null,
         cachedWordStart: -1,
@@ -354,6 +372,7 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
 
     cancelActiveRestore();
     const token = finishToken;
+    activeFinishingTa = textarea;
 
     let finished = false;
     let rafId = 0;
@@ -369,6 +388,7 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
     const cleanup = () => {
         if (finished) return;
         finished = true;
+        if (activeFinishingTa === textarea) activeFinishingTa = null;
         ac?.abort();
         cancelAnimationFrame(rafId);
         clearTimeout(quietTimer);
@@ -384,6 +404,7 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
     activeCleanup = cleanup;
 
     const doneMes = await waitForRenderReady(chat, mesId, reason, ac?.signal ?? null);
+    if (activeFinishingTa === textarea) activeFinishingTa = null;
     if (finished || !doneMes || token !== finishToken || watcher.moved()) {
         cleanup();
         return;
@@ -397,8 +418,8 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
     }
 
     const syncHeights = (m, mt) => {
-        if (m) observedHeights.set(m, m.offsetHeight);
-        if (mt) observedHeights.set(mt, mt.offsetHeight);
+        if (m) observedHeights.set(m, Math.round(m.getBoundingClientRect().height));
+        if (mt) observedHeights.set(mt, Math.round(mt.getBoundingClientRect().height));
     };
 
     const selfGuard = {
@@ -445,6 +466,7 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
         if (mutObs && currentMes !== observedMes) {
             state.domDirty = true;
             state.cachedPositions = null;
+            state.cachedTextIndex = null;
             attachObservers(currentMes);
         }
         applyFinish(state, chat, currentMes, getSettings(), selfGuard);
@@ -476,10 +498,14 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
         return;
     }
 
-    mutObs = new MutationObserver(() => {
+    mutObs = new MutationObserver((records) => {
         if (selfGuard.mutating || finished) return;
-        state.domDirty = true;
-        state.cachedPositions = null;
+        // Skip expensive TreeWalker + normalize() passes when only attributes (class/style/open/hidden) changed.
+        if (records.some((r) => r.type === 'childList' || r.type === 'characterData')) {
+            state.domDirty = true;
+            state.cachedPositions = null;
+            state.cachedTextIndex = null;
+        }
         scheduleReapply();
     });
 
@@ -489,7 +515,7 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
             let heightChanged = false;
             for (const entry of entries) {
                 const el = entry.target;
-                const h = el.offsetHeight;
+                const h = Math.round(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
                 if (observedHeights.get(el) !== h) {
                     observedHeights.set(el, h);
                     heightChanged = true;
@@ -505,11 +531,8 @@ export async function onEditFinishing(mes, textarea, reason = 'save', initialEve
     if (getSettings().scrollOnDone) {
         scrollListener = () => {
             if (finished || watcher.moved()) return;
-            const drift = Math.abs(chat.scrollTop - selfGuard.expectedScrollTop);
-            if (performance.now() <= selfGuard.selfScrollUntil && drift <= TIMING.SCROLL_DRIFT_TOLERANCE_PX) {
-                return;
-            }
-            if (drift > TIMING.SCROLL_DRIFT_TOLERANCE_PX) {
+            if (performance.now() <= selfGuard.selfScrollUntil) return;
+            if (Math.abs(chat.scrollTop - selfGuard.expectedScrollTop) > TIMING.SCROLL_DRIFT_TOLERANCE_PX) {
                 scheduleReapply();
             }
         };

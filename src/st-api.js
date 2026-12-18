@@ -1,11 +1,26 @@
-// Hover Edit 2.0.0 — SillyTavern API Adapter (targets SillyTavern 1.19.x with graceful fallbacks)
+// Hover Edit 2.1.0 — SillyTavern API Adapter (targets SillyTavern 1.19.x with graceful fallbacks)
 
-import { extension_settings } from '../../../../extensions.js';
-import * as ST from '../../../../../script.js';
 import { LOG } from './constants.js';
 
-let cachedTokenCounter; // undefined = unresolved, null = unavailable, function = counter
+let cachedTokenCounter = null; // function once resolved; never permanently caches null
+let nextCounterProbeAt = 0;
 let counterPromise = null;
+
+// Lazy legacy module cache: only populated if SillyTavern.getContext() lacks a needed API.
+let legacyST = null;
+let legacyExtSettings = null;
+let legacyLoadStarted = false;
+
+function warmLegacyModules() {
+    if (legacyLoadStarted) return;
+    legacyLoadStarted = true;
+    import('../../../../../script.js')
+        .then((mod) => { legacyST = mod; })
+        .catch(() => { /* running without legacy script.js path */ });
+    import('../../../../extensions.js')
+        .then((mod) => { legacyExtSettings = mod?.extension_settings ?? null; })
+        .catch(() => { /* running without legacy extensions.js path */ });
+}
 
 export function getContext() {
     try {
@@ -15,28 +30,38 @@ export function getContext() {
     }
 }
 
+function getLegacyST() {
+    if (!legacyST) warmLegacyModules();
+    return legacyST;
+}
+
 export function getExtensionSettings() {
-    return getContext()?.extensionSettings ?? extension_settings;
+    const ctxSettings = getContext()?.extensionSettings;
+    if (ctxSettings) return ctxSettings;
+    if (!legacyExtSettings) warmLegacyModules();
+    if (legacyExtSettings) return legacyExtSettings;
+    // Safe fallback container until SillyTavern finishes initializing.
+    return (window.__hoverEditFallbackSettings ??= {});
 }
 
 export function saveSettingsDebounced() {
-    const fn = getContext()?.saveSettingsDebounced ?? ST.saveSettingsDebounced;
+    const fn = getContext()?.saveSettingsDebounced ?? getLegacyST()?.saveSettingsDebounced;
     fn?.();
 }
 
 export function getChatArray() {
     const ctx = getContext();
-    return ctx?.chat ?? ST.chat;
+    return ctx?.chat ?? getLegacyST()?.chat;
 }
 
 function getEventSource() {
     const ctx = getContext();
-    return ctx?.eventSource ?? ST.eventSource ?? null;
+    return ctx?.eventSource ?? getLegacyST()?.eventSource ?? null;
 }
 
 function getEventTypes() {
     const ctx = getContext();
-    return ctx?.eventTypes ?? ctx?.event_types ?? ST.event_types ?? {};
+    return ctx?.eventTypes ?? ctx?.event_types ?? getLegacyST()?.event_types ?? {};
 }
 
 export function isAutoSaveEditsEnabled() {
@@ -46,71 +71,81 @@ export function isAutoSaveEditsEnabled() {
 
 export function isGenerationInProgress() {
     const ctx = getContext();
-    return Boolean(ctx?.streamingProcessor || ST.is_send_press);
+    return Boolean(ctx?.streamingProcessor || ctx?.isGenerating || getLegacyST()?.is_send_press);
 }
 
 export function getTimestamp() {
     const ctx = getContext();
     if (typeof ctx?.humanizedDateTime === 'function') return ctx.humanizedDateTime();
-    if (typeof ST.getMessageTimeStamp === 'function') return ST.getMessageTimeStamp();
+    const st = getLegacyST();
+    if (typeof st?.getMessageTimeStamp === 'function') return st.getMessageTimeStamp();
     return new Date().toISOString();
 }
 
 export async function saveChat(debounced = false) {
     const ctx = getContext();
+    const st = getLegacyST();
     const fn = debounced
-        ? (ST.saveChatDebounced ?? ctx?.saveChat ?? ST.saveChatConditional)
-        : (ctx?.saveChat ?? ST.saveChatConditional ?? ST.saveChatDebounced);
+        ? (st?.saveChatDebounced ?? ctx?.saveChat ?? st?.saveChatConditional)
+        : (ctx?.saveChat ?? st?.saveChatConditional ?? st?.saveChatDebounced);
     if (typeof fn === 'function') return await fn();
 }
 
 export function showSwipeButtons() {
     try {
         const ctx = getContext();
-        (ctx?.swipe?.show ?? ST.showSwipeButtons)?.();
+        (ctx?.swipe?.show ?? getLegacyST()?.showSwipeButtons)?.();
     } catch { /* cosmetic */ }
 }
 
 export function hideSwipeButtons() {
     try {
         const ctx = getContext();
-        (ctx?.swipe?.hide ?? ST.hideSwipeButtons)?.();
+        (ctx?.swipe?.hide ?? getLegacyST()?.hideSwipeButtons)?.();
     } catch { /* cosmetic */ }
 }
 
 export function refreshSwipeButtons(updateCounters = true) {
     try {
         const ctx = getContext();
-        (ctx?.swipe?.refresh ?? ST.refreshSwipeButtons)?.(updateCounters, false);
+        (ctx?.swipe?.refresh ?? getLegacyST()?.refreshSwipeButtons)?.(updateCounters, false);
     } catch { /* cosmetic */ }
 }
 
 export function addOneMessage(msg, opts) {
-    const fn = getContext()?.addOneMessage ?? ST.addOneMessage;
+    const fn = getContext()?.addOneMessage ?? getLegacyST()?.addOneMessage;
     if (typeof fn !== 'function') throw new Error('addOneMessage is unavailable');
     return fn(msg, opts);
 }
 
 export function updateMessageBlock(mesId, msg, opts) {
-    const fn = getContext()?.updateMessageBlock ?? ST.updateMessageBlock;
+    const fn = getContext()?.updateMessageBlock ?? getLegacyST()?.updateMessageBlock;
     if (typeof fn === 'function') fn(mesId, msg, opts);
 }
 
 export function hasDeleteMessageDirect() {
-    const fn = getContext()?.deleteMessage ?? ST.deleteMessage;
+    const fn = getContext()?.deleteMessage ?? getLegacyST()?.deleteMessage;
     return typeof fn === 'function';
 }
 
 export async function deleteMessageDirect(mesId, swipeIdx = undefined) {
-    const fn = getContext()?.deleteMessage ?? ST.deleteMessage;
+    const fn = getContext()?.deleteMessage ?? getLegacyST()?.deleteMessage;
     if (typeof fn !== 'function') return false;
     await fn(Number(mesId), swipeIdx, false);
     return true;
 }
 
-export async function deleteSwipeDirect() {
-    if (typeof ST.deleteSwipe === 'function') {
-        await ST.deleteSwipe();
+export async function deleteSwipeDirect(mesId = undefined, swipeIdx = undefined) {
+    if (Number.isInteger(mesId) && mesId >= 0 && Number.isInteger(swipeIdx) && swipeIdx >= 0) {
+        const ctxDelete = getContext()?.deleteMessage;
+        if (typeof ctxDelete === 'function') {
+            await ctxDelete(mesId, swipeIdx, false);
+            return true;
+        }
+    }
+    const st = getLegacyST();
+    if (typeof st?.deleteSwipe === 'function') {
+        await st.deleteSwipe();
         return true;
     }
     const run = getContext()?.executeSlashCommandsWithOptions;
@@ -136,19 +171,23 @@ export async function showConfirmPopup(html, okButton = 'Delete', cancelButton =
 }
 
 async function resolveTokenCounter() {
-    if (cachedTokenCounter !== undefined) return cachedTokenCounter;
+    if (typeof cachedTokenCounter === 'function') return cachedTokenCounter;
+    if (Date.now() < nextCounterProbeAt) return null;
     if (counterPromise) return counterPromise;
     counterPromise = (async () => {
         const ctx = getContext();
         if (typeof ctx?.getTokenCountAsync === 'function') return (cachedTokenCounter = ctx.getTokenCountAsync);
-        if (typeof ST.getTokenCountAsync === 'function') return (cachedTokenCounter = ST.getTokenCountAsync);
+        const st = getLegacyST();
+        if (typeof st?.getTokenCountAsync === 'function') return (cachedTokenCounter = st.getTokenCountAsync);
         try {
             const mod = await import('../../../../tokenizers.js');
             if (typeof mod?.getTokenCountAsync === 'function') return (cachedTokenCounter = mod.getTokenCountAsync);
             if (typeof mod?.getTokenCount === 'function') return (cachedTokenCounter = mod.getTokenCount);
         } catch { /* older SillyTavern version without scripts/tokenizers.js */ }
         if (typeof ctx?.getTokenCount === 'function') return (cachedTokenCounter = ctx.getTokenCount);
-        return (cachedTokenCounter = null);
+        // Back off briefly instead of permanently caching null.
+        nextCounterProbeAt = Date.now() + 5000;
+        return null;
     })().finally(() => {
         counterPromise = null;
     });

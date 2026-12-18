@@ -1,4 +1,4 @@
-// Hover Edit 2.0.0 — DOM Utilities, Visible-Text Caret Hit Testing, Mirror Measurement & Highlighting
+// Hover Edit 2.1.0 — DOM Utilities, Visible-Text Caret Hit Testing, Mirror Measurement & Highlighting
 
 import { NON_VISIBLE_TAGS } from './constants.js';
 import { expandWord, isWordAt, wordIndexNear } from './text-map.js';
@@ -93,7 +93,10 @@ export function scrollChatBy(chat, delta) {
             return;
         } catch { /* older browser fallback */ }
     }
+    const prevBehavior = chat.style.scrollBehavior;
+    chat.style.scrollBehavior = 'auto';
     chat.scrollTop = target;
+    chat.style.scrollBehavior = prevBehavior;
 }
 
 export function isEditableElement(el) {
@@ -168,17 +171,78 @@ function createVisibleTextWalker(root) {
 }
 
 /**
+ * Single-pass visible-text collection that also indexes text nodes and cumulative end offsets
+ * so caret and word ranges can be resolved in O(log M) without a second TreeWalker pass.
+ */
+export function collectVisibleText(root) {
+    const walker = createVisibleTextWalker(root);
+    const parts = [];
+    const nodes = [];
+    const ends = [];
+    let acc = 0;
+    let node;
+    while ((node = walker.nextNode())) {
+        const val = node.nodeValue;
+        if (val) {
+            parts.push(val);
+            nodes.push(node);
+            acc += val.length;
+            ends.push(acc);
+        }
+    }
+    return { text: parts.join(''), nodes, ends };
+}
+
+function findSpanIndex(ends, offset, inclusiveEnd = false) {
+    let lo = 0;
+    let hi = ends.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (inclusiveEnd ? ends[mid] < offset : ends[mid] <= offset) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < ends.length ? lo : -1;
+}
+
+/**
+ * Resolve caret and optional word [wordStart, wordEnd) positions in O(log M) from a collected index.
+ */
+export function resolveTextPositionsFromIndex(index, caretIdx, wordStart, wordEnd) {
+    const { nodes, ends } = index;
+    const needCaret = caretIdx >= 0;
+    const needWord = wordStart >= 0 && wordEnd > wordStart;
+    let caret = null;
+    let sPos = null;
+    let ePos = null;
+
+    if (needCaret) {
+        const ci = findSpanIndex(ends, caretIdx, false);
+        if (ci !== -1) {
+            const start = ci > 0 ? ends[ci - 1] : 0;
+            caret = { node: nodes[ci], offset: caretIdx - start };
+        }
+    }
+    if (needWord) {
+        const si = findSpanIndex(ends, wordStart, false);
+        if (si !== -1) {
+            const sStart = si > 0 ? ends[si - 1] : 0;
+            sPos = { node: nodes[si], offset: wordStart - sStart };
+            const ei = findSpanIndex(ends, wordEnd, true);
+            if (ei !== -1) {
+                const eStart = ei > 0 ? ends[ei - 1] : 0;
+                ePos = { node: nodes[ei], offset: wordEnd - eStart };
+            }
+        }
+    }
+    return { caret, sPos, ePos };
+}
+
+/**
  * Collect visible text of `root` (skipping <style>, <script>, <noscript>, <template>),
  * avoiding corruption from HTML/CSS/JS formatting extensions.
  */
 export function getVisibleText(root) {
-    const walker = createVisibleTextWalker(root);
-    const parts = [];
-    let node;
-    while ((node = walker.nextNode())) {
-        if (node.nodeValue) parts.push(node.nodeValue);
-    }
-    return parts.join('');
+    return collectVisibleText(root).text;
 }
 
 /**
@@ -186,7 +250,8 @@ export function getVisibleText(root) {
  */
 export function resolveTextPositions(root, caretIdx, wordStart, wordEnd) {
     const walker = createVisibleTextWalker(root);
-    const needWord = wordStart >= 0 && wordEnd >= wordStart;
+    const needCaret = caretIdx >= 0;
+    const needWord = wordStart >= 0 && wordEnd > wordStart;
     let acc = 0;
     let node;
     let caret = null;
@@ -196,12 +261,12 @@ export function resolveTextPositions(root, caretIdx, wordStart, wordEnd) {
     while ((node = walker.nextNode())) {
         const len = node.nodeValue.length;
         const nextAcc = acc + len;
-        if (!caret && caretIdx < nextAcc) caret = { node, offset: caretIdx - acc };
+        if (needCaret && !caret && caretIdx < nextAcc) caret = { node, offset: caretIdx - acc };
         if (needWord) {
             if (!sPos && wordStart < nextAcc) sPos = { node, offset: wordStart - acc };
             if (sPos && !ePos && wordEnd <= nextAcc) ePos = { node, offset: wordEnd - acc };
         }
-        if (caret && (!needWord || ePos)) break;
+        if ((!needCaret || caret) && (!needWord || ePos)) break;
         acc = nextAcc;
     }
     return { caret, sPos, ePos };
@@ -283,10 +348,13 @@ export function getRenderedContext(mesText, x, y, knownPos = null) {
 export function pointOnWord(x, y, pos = caretFromPoint(x, y)) {
     if (!pos || pos.node.nodeType !== Node.TEXT_NODE) return false;
     const text = pos.node.nodeValue;
+    if (!text) return false;
     for (const off of [pos.offset, pos.offset - 1]) {
         if (off < 0 || off >= text.length || !isWordAt(text, off)) continue;
         const c = text.charCodeAt(off);
-        const start = c >= 0xDC00 && c <= 0xDFFF && off > 0 ? off - 1 : off;
+        const start = c >= 0xDC00 && c <= 0xDFFF && off > 0
+            && text.charCodeAt(off - 1) >= 0xD800 && text.charCodeAt(off - 1) <= 0xDBFF
+            ? off - 1 : off;
         const hi = text.charCodeAt(start);
         const end = Math.min(text.length, start + (hi >= 0xD800 && hi <= 0xDBFF ? 2 : 1));
         const range = document.createRange();

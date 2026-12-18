@@ -1,4 +1,4 @@
-// Hover Edit 2.0.0 — Rendered <-> Raw Markdown Text Mapping & Word Boundaries
+// Hover Edit 2.1.0 — Rendered <-> Raw Markdown Text Mapping & Word Boundaries
 
 const KEEP = /[\p{L}\p{N}]/u;
 const WORDCH = /[\p{L}\p{N}\p{M}]/u;
@@ -269,13 +269,13 @@ export function normalize(str, isRaw = false, withMap = true, splitOffset = -1) 
     };
 }
 
-function findBestOccurrence(haystack, needle, offset, expected) {
-    let idx = haystack.indexOf(needle);
-    if (idx === -1) return -1;
+function scanBestInRange(haystack, needle, offset, expected, fromIdx, toIdx) {
+    let idx = haystack.indexOf(needle, fromIdx);
+    if (idx === -1 || idx > toIdx) return -1;
     let best = idx + offset;
     let bestDist = Math.abs(best - expected);
 
-    while ((idx = haystack.indexOf(needle, idx + 1)) !== -1) {
+    while ((idx = haystack.indexOf(needle, idx + 1)) !== -1 && idx <= toIdx) {
         const candidate = idx + offset;
         const d = Math.abs(candidate - expected);
         if (d < bestDist) {
@@ -286,6 +286,22 @@ function findBestOccurrence(haystack, needle, offset, expected) {
         }
     }
     return best;
+}
+
+function findBestOccurrence(haystack, needle, offset, expected) {
+    const maxStart = haystack.length - needle.length;
+    if (maxStart < 0) return -1;
+
+    // Proximity-first search on long messages avoids scanning the entire prefix.
+    if (haystack.length > 4096) {
+        const center = Math.round(expected - offset);
+        const winStart = Math.max(0, center - 2048);
+        const winEnd = Math.min(maxStart, center + 2048);
+        const local = scanBestInRange(haystack, needle, offset, expected, winStart, winEnd);
+        if (local !== -1) return local;
+    }
+
+    return scanBestInRange(haystack, needle, offset, expected, 0, maxStart);
 }
 
 export function matchIndex(srcText, dstText, k) {
@@ -312,7 +328,7 @@ export function countBelow(arr, v) {
     let lo = 0;
     let hi = arr.length;
     while (lo < hi) {
-        const mid = (lo + hi) >> 1;
+        const mid = (lo + hi) >>> 1;
         if (arr[mid] < v) lo = mid + 1; else hi = mid;
     }
     return lo;
@@ -345,8 +361,10 @@ export function computeRawIndex(raw, full, caretOffset) {
             }
             return limit;
         }
-        const hit = raw.lastIndexOf(prevCh, limit - 1);
-        if (hit >= base) return hit + 1;
+        if (limit > base) {
+            const hit = raw.lastIndexOf(prevCh, limit - 1);
+            if (hit >= base) return hit + 1;
+        }
     }
 
     return Math.min(base + gap, limit);
@@ -360,7 +378,7 @@ export function mapRawPosition(fromRaw, toRaw, pos) {
 
     const from = normalize(fromRaw, true);
     const to = normalize(toRaw, true);
-    if (!to.text.length) return toRaw.length;
+    if (!to.text.length) return pos === 0 ? 0 : Math.min(pos, toRaw.length);
 
     const clamped = Math.max(0, Math.min(fromRaw.length, pos));
     const k = countBelow(from.map, clamped);
@@ -445,7 +463,7 @@ export function expandWord(str, i) {
                 if (i >= a && i < b) return [a, b];
             }
         } catch { /* Intl.Segmenter unavailable */ }
-        return [cpStart, cpEnd];
+        return NO_SPACE_SCRIPT.test(slice) ? [cpStart, cpEnd] : [s, e];
     }
     return [s, e];
 }
@@ -458,7 +476,8 @@ export function wordIndexNear(str, pos) {
         if (isWordAt(str, pos + j)) return pos + j;
     }
     for (let j = 1; j <= 4; j++) {
-        if (pos - j >= 0 && str.charCodeAt(pos - j) === 10) break;
+        if (pos - 1 - j < 0) break;
+        if (str.charCodeAt(pos - j) === 10) break;
         if (isWordAt(str, pos - 1 - j)) return pos - 1 - j;
     }
     return -1;

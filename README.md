@@ -1,6 +1,10 @@
-# Hover Edit (v2.0.0)
+# Hover Edit (v2.1.0)
 
 A quality of life [SillyTavern](https://github.com/SillyTavern/SillyTavern) extension that lets you hover your mouse right where you want to edit a message, press a hotkey (or double click), and jump straight to that exact spot in edit mode—rebuilt from scratch in **2.0.0** for modern SillyTavern (1.19.x+), smoother performance, and resilient scroll restoration alongside message-formatting extensions.
+
+## What's New in 2.1.0
+
+- **Message-to-message navigation (`Alt + Page Up` / `Alt + Page Down`):** Jump the chat straight to the top of the previous or next message with each press (or hold to step through quickly). When you are partway down a tall message, `Alt + Page Up` snaps to the top of that message first, and pressing it again moves to the previous message. Both hotkeys are fully rebindable in **Extensions → Hover Edit**.
 
 ## What's New in 2.0.0
 
@@ -14,6 +18,7 @@ A quality of life [SillyTavern](https://github.com/SillyTavern/SillyTavern) exte
 
 - **Hover + hotkey editing (`Alt + E`):** Point at a word in any message, press the hotkey, and enter edit mode with the caret placed right under your cursor.
 - **Mouse-only workflow:** Double click (or optionally single click) any word to edit it, and click anywhere outside the edit box to save.
+- **Message-top navigation (`Alt + Page Up` / `Alt + Page Down`):** Scroll directly to the top of the previous or next message to quickly navigate long chats and large messages.
 - **Fully rebindable hotkeys:** Click any hotkey button in **Extensions → Hover Edit** and press your preferred key combination.
 - **Caret stays under your mouse:** Scrolls the chat (and internal editor if fixed-height) so the caret lands at your cursor's vertical position.
 - **Scrolls back to your caret on save or cancel:** Keeps the rendered text at your last caret position anchored on screen, even when formatting extensions reshape the message afterwards.

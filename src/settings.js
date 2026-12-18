@@ -1,4 +1,4 @@
-// Hover Edit 2.0.0 — Settings, Hotkey Formatting & Settings Drawer UI
+// Hover Edit 2.1.0 — Settings, Hotkey Formatting & Settings Drawer UI
 
 import {
     DEFAULT_SETTINGS,
@@ -13,7 +13,7 @@ import { getExtensionSettings, saveSettingsDebounced } from './st-api.js';
 
 const RE_FN_KEY = /^F(?:[1-9]|1[0-9]|2[0-4])$/;
 
-let capturingSlot = null; // null | 'edit' | 'copy' | 'delete' | 'save' | 'swipe' | 'post'
+let capturingSlot = null; // null | 'edit' | 'copy' | 'delete' | 'save' | 'swipe' | 'post' | 'prevMessage' | 'nextMessage'
 let onSettingsChanged = () => {};
 
 function sanitizeHotkey(raw, def) {
@@ -42,15 +42,26 @@ export function loadSettings() {
         ? ext[MODULE]
         : {};
     const s = Object.assign({}, DEFAULT_SETTINGS, saved);
+    const seen = [];
     for (const slot of Object.values(HOTKEY_SLOTS)) {
-        s[slot.setting] = sanitizeHotkey(saved[slot.setting], slot.def);
+        let hk = sanitizeHotkey(saved[slot.setting], slot.def);
+        // Resolve upgrade collisions (e.g. a saved 2.0.0 binding matching a newly added 2.1.0 default)
+        if (seen.some((existing) => hotkeysEqual(existing, hk))) {
+            const altShift = { ...hk, shift: !hk.shift };
+            const altCtrl = { ...hk, ctrl: !hk.ctrl };
+            if (!seen.some((existing) => hotkeysEqual(existing, altShift))) hk = altShift;
+            else if (!seen.some((existing) => hotkeysEqual(existing, altCtrl))) hk = altCtrl;
+        }
+        s[slot.setting] = hk;
+        seen.push(hk);
     }
     ext[MODULE] = s;
     return s;
 }
 
 export function cfg() {
-    return getExtensionSettings()[MODULE];
+    const ext = getExtensionSettings();
+    return ext[MODULE] ?? loadSettings();
 }
 
 export function getCapturingSlot() {
@@ -89,7 +100,7 @@ export function hotkeyMatches(e, hk) {
 }
 
 export function isNativeSave(hk) {
-    return hk.code === 'Enter' && (hk.ctrl !== hk.meta) && !hk.alt && !hk.shift;
+    return (hk.code === 'Enter' || hk.code === 'NumpadEnter') && (hk.ctrl !== hk.meta) && !hk.alt && !hk.shift;
 }
 
 export function handleCaptureKeyDown(e) {
@@ -97,7 +108,8 @@ export function handleCaptureKeyDown(e) {
     e.preventDefault();
     e.stopImmediatePropagation();
 
-    if (!e.code || e.code === 'Unidentified' || MODIFIER_CODES.has(e.code) || NON_BINDABLE_CODES.has(e.code)) {
+    if (e.isComposing || e.key === 'Process' || !e.code || e.code === 'Unidentified'
+        || MODIFIER_CODES.has(e.code) || NON_BINDABLE_CODES.has(e.code)) {
         return true;
     }
 
@@ -117,6 +129,19 @@ export function handleCaptureKeyDown(e) {
         return true;
     }
 
+    const candidate = {
+        code: e.code,
+        ctrl: e.ctrlKey,
+        alt: e.altKey,
+        shift: e.shiftKey,
+        meta: e.metaKey,
+    };
+
+    if (capturingSlot !== 'save' && isNativeSave(candidate)) {
+        window.toastr?.warning('Ctrl/Cmd + Enter is reserved for SillyTavern\'s native save shortcut.', 'Hover Edit');
+        return true;
+    }
+
     const clash = Object.entries(HOTKEY_SLOTS)
         .find(([key, other]) => key !== capturingSlot && hotkeyMatches(e, cfg()[other.setting]));
     if (clash) {
@@ -124,13 +149,7 @@ export function handleCaptureKeyDown(e) {
         return true;
     }
 
-    cfg()[slot.setting] = {
-        code: e.code,
-        ctrl: e.ctrlKey,
-        alt: e.altKey,
-        shift: e.shiftKey,
-        meta: e.metaKey,
-    };
+    cfg()[slot.setting] = candidate;
     capturingSlot = null;
     onSettingsChanged();
     saveSettingsDebounced();
@@ -258,6 +277,21 @@ export function buildSettingsUI(syncCallback) {
                         <div id="hover_edit_post_reset_btn" class="menu_button" role="button" tabindex="0" title="Reset to ${hotkeyLabel(HOTKEY_DEFAULTS.post)}">Reset</div>
                     </div>
                     <small class="hover_edit_hint">Posts what is in the send box as a message from the character, right away, without sending anything to the AI. Works whatever the connection status is.</small>
+                </div>
+                <div class="hover_edit_hotkey_group">
+                    <small>Previous message hotkey (scroll chat to the top of the previous message):</small>
+                    <div class="hover_edit_hotkey_row">
+                        <div id="hover_edit_prev_msg_hotkey_btn" class="menu_button hover_edit_hotkey_btn" role="button" tabindex="0"></div>
+                        <div id="hover_edit_prev_msg_reset_btn" class="menu_button" role="button" tabindex="0" title="Reset to ${hotkeyLabel(HOTKEY_DEFAULTS.prevMessage)}">Reset</div>
+                    </div>
+                </div>
+                <div class="hover_edit_hotkey_group">
+                    <small>Next message hotkey (scroll chat to the top of the next message):</small>
+                    <div class="hover_edit_hotkey_row">
+                        <div id="hover_edit_next_msg_hotkey_btn" class="menu_button hover_edit_hotkey_btn" role="button" tabindex="0"></div>
+                        <div id="hover_edit_next_msg_reset_btn" class="menu_button" role="button" tabindex="0" title="Reset to ${hotkeyLabel(HOTKEY_DEFAULTS.nextMessage)}">Reset</div>
+                    </div>
+                    <small class="hover_edit_hint">Jumps the chat directly to the top of the previous or next message. When partway down a tall message, Previous Message snaps to its top first.</small>
                 </div>
             </div>
         </div>
