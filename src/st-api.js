@@ -1,4 +1,4 @@
-// Hover Edit 2.1.0 — SillyTavern API Adapter (targets SillyTavern 1.19.x with graceful fallbacks)
+// Hover Edit 2.1.0 — SillyTavern API Adapter (targets SillyTavern 1.19.x–1.20.x with graceful fallbacks)
 
 import { LOG } from './constants.js';
 
@@ -71,7 +71,17 @@ export function isAutoSaveEditsEnabled() {
 
 export function isGenerationInProgress() {
     const ctx = getContext();
-    return Boolean(ctx?.streamingProcessor || ctx?.isGenerating || getLegacyST()?.is_send_press);
+    let generating = false;
+    if (typeof ctx?.isGenerating === 'function') {
+        try {
+            generating = Boolean(ctx.isGenerating());
+        } catch {
+            generating = false;
+        }
+    } else {
+        generating = Boolean(ctx?.isGenerating);
+    }
+    return Boolean(generating || ctx?.streamingProcessor || getLegacyST()?.is_send_press);
 }
 
 export function getTimestamp() {
