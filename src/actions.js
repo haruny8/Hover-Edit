@@ -5,7 +5,6 @@
 import { LOG, TIMING } from './constants.js';
 import {
     addOneMessage,
-    countMessageTokens,
     countMessageTokensDetailed,
     deleteMessageDirect,
     deleteSwipeDirect,
@@ -64,6 +63,40 @@ export function cancelPendingDraftPurge() {
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeHtml = (str) => String(str).replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
 
+async function countSplitMessageTokens(reasoningText, responseText) {
+    const [totalResult, reasoningResult, responseResult] = await Promise.all([
+        countMessageTokensDetailed(reasoningText + responseText),
+        countMessageTokensDetailed(reasoningText),
+        countMessageTokensDetailed(responseText),
+    ]);
+    if (!totalResult.ok || !reasoningResult.ok || !responseResult.ok) return null;
+    return {
+        total: totalResult.count,
+        reasoning: reasoningResult.count ?? 0,
+        response: responseResult.count ?? 0,
+    };
+}
+
+function storeSplitTokenCounts(extra, counts) {
+    if (!extra || !counts) return;
+    if (counts.total !== null) extra.token_count = counts.total;
+    else delete extra.token_count;
+    extra.reasoning_token_count = counts.reasoning;
+    extra.response_token_count = counts.response;
+}
+
+function updateTokenCounterDisplay(messageElement, counts) {
+    const counter = messageElement?.querySelector('.tokenCounterDisplay');
+    const responseValue = counter?.querySelector('.tokenCounterTotalValue');
+    const reasoningValue = counter?.querySelector('.tokenCounterReasoningValue');
+    const reasoningCounter = counter?.querySelector('.tokenCounterReasoning');
+    if (!responseValue || !reasoningValue || !reasoningCounter) return;
+
+    responseValue.textContent = counts?.response ? String(counts.response) : '';
+    reasoningValue.textContent = counts?.reasoning ? String(counts.reasoning) : '';
+    reasoningCounter.classList.toggle('tokenCounterReasoningHidden', !counts?.reasoning);
+}
+
 /* ------------------------------------------------------------------ */
 /* Token count refresh                                                 */
 /* ------------------------------------------------------------------ */
@@ -75,33 +108,36 @@ export async function refreshMessageTokenCount(id) {
 
     const editedText = msg.mes;
     const expectedSwipe = msg.swipe_id;
-    const prevCount = msg.extra?.token_count;
+    const reasoningText = String(msg.extra?.reasoning ?? '');
+    const previousCounts = [
+        msg.extra?.token_count,
+        msg.extra?.reasoning_token_count,
+        msg.extra?.response_token_count,
+    ];
 
-    const { ok, count } = await countMessageTokensDetailed(editedText);
-    if (!ok) return;
+    const counts = await countSplitMessageTokens(reasoningText, editedText);
+    if (!counts) return;
 
     const curChat = getChatArray();
     if (curChat?.[id] !== msg || msg.mes !== editedText || msg.swipe_id !== expectedSwipe) return;
 
     if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
-    if (count !== null) msg.extra.token_count = count;
-    else delete msg.extra.token_count;
+    storeSplitTokenCounts(msg.extra, counts);
 
     if (Array.isArray(msg.swipes) && Array.isArray(msg.swipe_info)) {
         const cur = Number.isInteger(msg.swipe_id) && msg.swipe_id >= 0 && msg.swipe_id < msg.swipes.length ? msg.swipe_id : 0;
         const info = msg.swipe_info[cur];
         if (info && typeof info === 'object') {
             if (!info.extra || typeof info.extra !== 'object') info.extra = {};
-            if (count !== null) info.extra.token_count = count;
-            else delete info.extra.token_count;
+            storeSplitTokenCounts(info.extra, counts);
         }
     }
 
     const mesEl = findMessageById(document.getElementById('chat'), id);
-    const tokEl = mesEl?.querySelector('.tokenCounterDisplay');
-    if (tokEl) tokEl.textContent = count !== null ? `${count}t` : '';
+    updateTokenCounterDisplay(mesEl, counts);
 
-    if (count !== prevCount) {
+    const nextCounts = [counts.total, counts.reasoning, counts.response];
+    if (previousCounts.some((value, index) => value !== nextCounts[index])) {
         await saveChat(true);
     }
 }
@@ -382,7 +418,11 @@ export async function deleteHovered(x, y) {
 function cloneExtra(extra, keepTokenCount = false) {
     let copy;
     try { copy = structuredClone(extra ?? {}); } catch { copy = { ...(extra ?? {}) }; }
-    if (!keepTokenCount) delete copy.token_count;
+    if (!keepTokenCount) {
+        delete copy.token_count;
+        delete copy.reasoning_token_count;
+        delete copy.response_token_count;
+    }
     return copy;
 }
 
@@ -414,7 +454,7 @@ export async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
 
     actionState.swipeSaving = true;
     try {
-        const tokenPromise = countMessageTokens(newText);
+        const tokenPromise = countSplitMessageTokens(String(msg.extra?.reasoning ?? ''), newText);
 
         onEditFinishing(mes, textarea, 'swipe', initialEvent, cfg).catch((err) => console.warn(LOG, err));
 
@@ -457,33 +497,33 @@ export async function saveEditAsNewSwipe(mes, textarea, initialEvent = null) {
 
         const tokCount = await Promise.race([tokenPromise, sleep(TIMING.TOKEN_COUNT_WAIT_MS).then(() => undefined)]);
         const curMes = findMessageById(document.getElementById('chat'), mesId) ?? liveMes;
-        const tokEl = curMes.querySelector('.tokenCounterDisplay');
-        if (typeof tokCount === 'number') {
+        if (tokCount) {
             const curChat = getChatArray();
             if (curChat?.[mesId] === msg && msg.swipes?.[newSwipeIdx] === newText) {
                 if (msg.swipe_info[newSwipeIdx]) {
-                    msg.swipe_info[newSwipeIdx].extra = { ...(msg.swipe_info[newSwipeIdx].extra ?? {}), token_count: tokCount };
+                    msg.swipe_info[newSwipeIdx].extra ??= {};
+                    storeSplitTokenCounts(msg.swipe_info[newSwipeIdx].extra, tokCount);
                 }
                 if (msg.swipe_id === newSwipeIdx && msg.mes === newText) {
-                    msg.extra.token_count = tokCount;
-                    if (tokEl) tokEl.textContent = `${tokCount}t`;
+                    storeSplitTokenCounts(msg.extra, tokCount);
+                    updateTokenCounterDisplay(curMes, tokCount);
                 }
             }
         } else {
-            if (tokEl) tokEl.textContent = '';
             if (tokCount === undefined) {
+                updateTokenCounterDisplay(curMes, null);
                 tokenPromise.then((lateCount) => {
-                    if (typeof lateCount !== 'number') return;
+                    if (!lateCount) return;
                     const curChat = getChatArray();
                     if (curChat?.[mesId] !== msg || msg.swipes?.[newSwipeIdx] !== newText) return;
                     if (msg.swipe_info[newSwipeIdx]) {
-                        msg.swipe_info[newSwipeIdx].extra = { ...(msg.swipe_info[newSwipeIdx].extra ?? {}), token_count: lateCount };
+                        msg.swipe_info[newSwipeIdx].extra ??= {};
+                        storeSplitTokenCounts(msg.swipe_info[newSwipeIdx].extra, lateCount);
                     }
                     if (msg.swipe_id !== newSwipeIdx || msg.mes !== newText) return saveChat(true);
-                    msg.extra.token_count = lateCount;
+                    storeSplitTokenCounts(msg.extra, lateCount);
                     const latestMes = findMessageById(document.getElementById('chat'), mesId);
-                    const curTok = latestMes?.querySelector('.tokenCounterDisplay');
-                    if (curTok) curTok.textContent = `${lateCount}t`;
+                    updateTokenCounterDisplay(latestMes, lateCount);
                     return saveChat(true);
                 }).catch((err) => console.warn(LOG, err));
             }
@@ -551,11 +591,11 @@ async function postAsCharacter(text, speaker, chatArr) {
             msg.swipes[0] = msg.mes;
         }
         countedText = msg.mes;
-        tokenPromise = countMessageTokens(countedText);
+        tokenPromise = countSplitMessageTokens(String(msg.extra?.reasoning ?? ''), countedText);
         fastCount = await Promise.race([tokenPromise, sleep(TIMING.TOKEN_COUNT_WAIT_MS).then(() => undefined)]);
-        if (typeof fastCount === 'number') {
-            msg.extra.token_count = fastCount;
-            msg.swipe_info[0].extra.token_count = fastCount;
+        if (fastCount) {
+            storeSplitTokenCounts(msg.extra, fastCount);
+            storeSplitTokenCounts(msg.swipe_info[0].extra, fastCount);
         }
         addOneMessage(msg);
         rendered = true;
@@ -578,16 +618,16 @@ async function postAsCharacter(text, speaker, chatArr) {
 
     if (fastCount === undefined && tokenPromise) {
         tokenPromise.then((lateCount) => {
-            if (typeof lateCount !== 'number') return;
+            if (!lateCount) return;
             const curChat = getChatArray();
             if (curChat?.[id] !== msg || msg.swipes?.[0] !== countedText) return;
             if (msg.swipe_info[0]) {
-                msg.swipe_info[0].extra = { ...(msg.swipe_info[0].extra ?? {}), token_count: lateCount };
+                msg.swipe_info[0].extra ??= {};
+                storeSplitTokenCounts(msg.swipe_info[0].extra, lateCount);
             }
             if (msg.swipe_id !== 0 || msg.mes !== countedText) return saveChat(true);
-            msg.extra.token_count = lateCount;
-            const counter = findMessageById(document.getElementById('chat'), id)?.querySelector('.tokenCounterDisplay');
-            if (counter) counter.textContent = `${lateCount}t`;
+            storeSplitTokenCounts(msg.extra, lateCount);
+            updateTokenCounterDisplay(findMessageById(document.getElementById('chat'), id), lateCount);
             return saveChat(true);
         }).catch((err) => console.warn(LOG, err));
     }
